@@ -35,7 +35,10 @@ from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.streaming.coll.allgather import AllGather
-from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
+from rapidsmpf.streaming.core.memory_reserve_or_wait import (
+    missing_net_memory_delta,
+    reserve_memory,
+)
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
@@ -75,7 +78,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
     from rmm.pylibrmm.stream import Stream
 
-    from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.dsl.ir import IR, IRExecutionContext, Join
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.typing import Schema
 
@@ -86,6 +89,30 @@ type OrderingMetadata = dict[int, OrderKey]
 CUDF_ROW_LIMIT = 2**31 - 1
 # Stay well below the cuDF row limit when forming a single table/partition.
 MAX_ROWS_PER_PARTITION = CUDF_ROW_LIMIT // 4
+
+
+def search_bound_positions(
+    haystack: plc.Table,
+    needles: plc.Table,
+    orders: list[plc.types.Order],
+    null_orders: list[plc.types.NullOrder],
+    stream: Stream,
+) -> tuple[list[int], list[int]]:
+    """
+    Return lower and upper insertion positions for rows in a sorted table.
+
+    Both tables must be valid on ``stream``. The returned positions are ready
+    on the host, so callers should run this helper off the actor event loop.
+    """
+    if needles.num_rows() == 0:
+        return [], []
+    lower = plc.search.lower_bound(
+        haystack, needles, orders, null_orders, stream=stream
+    )
+    upper = plc.search.upper_bound(
+        haystack, needles, orders, null_orders, stream=stream
+    )
+    return lower.to_pylist(stream=stream), upper.to_pylist(stream=stream)
 
 
 class ChunkStore:
@@ -929,6 +956,43 @@ async def concat_batch(
         return TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
+
+
+async def evaluate_join_pair(
+    context: Context,
+    ir: Join,
+    ir_context: IRExecutionContext,
+    left: TableChunk,
+    right: TableChunk,
+) -> TableChunk:
+    """Evaluate one pair of join inputs under a shared memory reservation."""
+    (left, right), _ = await make_table_chunks_available_or_wait(
+        context,
+        [left, right],
+        reserve_extra=0,
+        net_memory_delta=missing_net_memory_delta,
+    )
+    size = sum(
+        col.device_buffer_size()
+        for chunk in (left, right)
+        for col in chunk.table_view().columns()
+    )
+    df = await run_with_reservation(
+        context,
+        ir_context,
+        size,
+        evaluate_ir,
+        ir,
+        chunk_to_frame(left, ir.children[0]),
+        chunk_to_frame(right, ir.children[1]),
+        context=ir_context,
+    )
+    del left, right
+    result = TableChunk.from_pylibcudf_table(
+        df.table, df.stream, exclusive_view=True, br=context.br()
+    )
+    del df
+    return result
 
 
 async def evaluate_batch(

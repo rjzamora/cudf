@@ -163,6 +163,26 @@ def is_row_ordered_by(
     )
 
 
+def global_ordered_prefix(
+    partitioning: Partitioning | None, key_indices: Sequence[int]
+) -> tuple[OrderKey, ...] | None:
+    """Return the longest ungrouped global row ordering on the given keys."""
+    if partitioning is None:
+        return None
+    best: tuple[OrderKey, ...] | None = None
+    for row in partitioning.row_orderings:
+        if row.scope != RowOrderingScope.GLOBAL or row.group_keys:
+            continue
+        prefix = row.order_keys[: len(key_indices)]
+        if not prefix or tuple(key.column_index for key in prefix) != tuple(
+            key_indices[: len(prefix)]
+        ):
+            continue
+        if best is None or len(prefix) > len(best):
+            best = prefix
+    return best
+
+
 def _deduplicate_row_orderings(
     orderings: Sequence[RowOrdering],
 ) -> tuple[RowOrdering, ...]:

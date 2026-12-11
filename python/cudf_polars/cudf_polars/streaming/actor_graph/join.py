@@ -47,10 +47,13 @@ from cudf_polars.streaming.actor_graph.dispatch import (
 )
 from cudf_polars.streaming.actor_graph.join_planning import JoinPlanningState
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
+from cudf_polars.streaming.actor_graph.ordered_join import OrderedJoin
 from cudf_polars.streaming.actor_graph.partitioning import (
     NormalizedPartitioning,
+    global_ordered_prefix,
     is_row_ordered_by,
     maybe_remap_partitioning,
+    partitioning_or_none,
     remap_ordering_keys,
 )
 from cudf_polars.streaming.actor_graph.prefilter import (
@@ -72,11 +75,11 @@ from cudf_polars.streaming.actor_graph.utils import (
     chunk_to_frame,
     concat_batch,
     empty_table_chunk,
+    evaluate_join_pair,
     gather_in_task_group,
     process_children,
     recv_metadata,
     replay_buffered_channel,
-    run_with_reservation,
     sample_inputs,
     send_metadata,
     shutdown_on_error,
@@ -142,15 +145,19 @@ def _remap_join_partitioning(
     metadata: ChannelMetadata,
     child_index: int,
     context: Context,
+    *,
+    preserves_row_order: bool | None = None,
 ) -> Partitioning | None:
     """Remap one join input's metadata to the output schema."""
     side: Literal["left", "right"] = "left" if child_index == 0 else "right"
+    if preserves_row_order is None:
+        preserves_row_order = _preserved_join_side(ir) == side
     return maybe_remap_partitioning(
         ir,
         metadata.partitioning,
         child_index=child_index,
         context=context,
-        preserves_row_order=_preserved_join_side(ir) == side,
+        preserves_row_order=preserves_row_order,
     )
 
 
@@ -209,7 +216,21 @@ class OrderedJoinStrategy:
     """Whether right input rows follow ``right_input_ordering``."""
 
 
-type JoinStrategy = BroadcastJoinStrategy | ShuffleJoinStrategy | OrderedJoinStrategy
+@dataclass(frozen=True)
+class CursorJoinStrategy:
+    """Join globally ordered rows without flat partition boundaries."""
+
+    owner_index: Literal[0, 1]
+    owner_keys: tuple[OrderKey, ...]
+    other_keys: tuple[OrderKey, ...]
+
+
+type JoinStrategy = (
+    BroadcastJoinStrategy
+    | ShuffleJoinStrategy
+    | OrderedJoinStrategy
+    | CursorJoinStrategy
+)
 type OrderedJoinDecision = Literal[
     "ordered_aligned",
     "ordered_adjust_left",
@@ -759,6 +780,47 @@ def _make_ordered_strategy(
     )
 
 
+def _make_cursor_strategy(
+    ir: Join, left_metadata: ChannelMetadata, right_metadata: ChannelMetadata
+) -> CursorJoinStrategy | None:
+    """Find a compatible global row-order prefix on both join inputs."""
+    if (
+        ir.options[0] not in ("Inner", "Left", "Right", "Semi", "Anti")
+        or ir.options[2] is not None
+        or ir.options[5] != "none"
+        or ir.predicate is not None
+        or left_metadata.duplicated
+        or right_metadata.duplicated
+    ):
+        return None
+    left, right = ir.children[:2]
+    left_indices = names_to_indices(ir.left_on, left.schema, concrete_prefix=True)
+    right_indices = names_to_indices(ir.right_on, right.schema, concrete_prefix=True)
+    left_prefix = global_ordered_prefix(left_metadata.partitioning, left_indices)
+    right_prefix = global_ordered_prefix(right_metadata.partitioning, right_indices)
+    if left_prefix is None or right_prefix is None:
+        return None
+    left_names, right_names = tuple(left.schema), tuple(right.schema)
+    width = 0
+    for left_key, right_key in zip(left_prefix, right_prefix, strict=False):
+        if (
+            left_key.order != right_key.order
+            or left_key.null_order != right_key.null_order
+            or left.schema[left_names[left_key.column_index]]
+            != right.schema[right_names[right_key.column_index]]
+        ):
+            break
+        width += 1
+    if not width:
+        return None
+    owner_index: Literal[0, 1] = 1 if ir.options[0] == "Right" else 0
+    return CursorJoinStrategy(
+        owner_index,
+        (left_prefix if owner_index == 0 else right_prefix)[:width],
+        (right_prefix if owner_index == 0 else left_prefix)[:width],
+    )
+
+
 async def _join_chunks(
     context: Context,
     ir: Join,
@@ -774,7 +836,6 @@ async def _join_chunks(
         recv_metadata(ch_right, context),
     )
 
-    left, right = ir.children[:2]
     while True:
         left_msg, right_msg = await gather_in_task_group(
             ch_left.recv(context), ch_right.recv(context)
@@ -794,41 +855,13 @@ async def _join_chunks(
             f"Left: {left_msg.sequence_number}, Right: {right_msg.sequence_number}"
         )
 
-        # Unknown: both chunks are freed but the join output replaces them,
-        # and its size depends on selectivity we cannot estimate here.
-        (left_chunk, right_chunk), _ = await make_table_chunks_available_or_wait(
+        output_chunk = await evaluate_join_pair(
             context,
-            [
-                TableChunk.from_message(left_msg, br=context.br()),
-                TableChunk.from_message(right_msg, br=context.br()),
-            ],
-            reserve_extra=0,
-            net_memory_delta=missing_net_memory_delta,
-        )
-
-        input_bytes = sum(
-            col.device_buffer_size()
-            for col in (
-                *left_chunk.table_view().columns(),
-                *right_chunk.table_view().columns(),
-            )
-        )
-        df = await run_with_reservation(
-            context,
-            ir_context,
-            input_bytes,
-            evaluate_ir,
             ir,
-            chunk_to_frame(left_chunk, left),
-            chunk_to_frame(right_chunk, right),
-            context=ir_context,
+            ir_context,
+            TableChunk.from_message(left_msg, br=context.br()),
+            TableChunk.from_message(right_msg, br=context.br()),
         )
-        del left_chunk, right_chunk
-
-        output_chunk = TableChunk.from_pylibcudf_table(
-            df.table, df.stream, exclusive_view=True, br=context.br()
-        )
-        del df
         await send_chunk(
             context,
             ch_out,
@@ -1199,13 +1232,14 @@ def _choose_strategy_from_samples(
     left_sample: TableSizeStats,
     right_sample: TableSizeStats,
     chunkwise: bool,
+    cursor_strategy: CursorJoinStrategy | None,
     tracer: ActorTracer | None,
     allow_broadcast: bool = True,
 ) -> JoinStrategy:
     """
     Choose a tentative broadcast side or a committed non-broadcast plan.
 
-    When ``allow_broadcast`` is false, choose a shuffle plan.
+    When ``allow_broadcast`` is false, choose a cursor or shuffle plan.
     """
     if chunkwise:
         if tracer is not None:
@@ -1278,6 +1312,11 @@ def _choose_strategy_from_samples(
         broadcast_side = "right"
     if broadcast_side is not None:
         return BroadcastJoinStrategy(side=broadcast_side)
+
+    if cursor_strategy is not None:
+        if tracer is not None:
+            tracer.decision = "ordered_cursor"
+        return cursor_strategy
 
     # Couldn't broadcast - Use a shuffle join instead.
     estimated_output_size = max(left_total, right_total)
@@ -1352,7 +1391,7 @@ def join_input_requires_redistribution(
     """Return whether the join strategy redistributes an input side."""
     if isinstance(strategy, BroadcastJoinStrategy):
         return side == strategy.side and not metadata.duplicated
-    if isinstance(strategy, OrderedJoinStrategy):
+    if isinstance(strategy, (OrderedJoinStrategy, CursorJoinStrategy)):
         # Ordered inputs already have a viable join strategy without adaptive
         # sampling. Keep that strategy and avoid introducing a sampled
         # prefilter pipeline solely to optimize boundary alignment.
@@ -1621,7 +1660,7 @@ async def choose_strategy(
     *,
     tracer: ActorTracer | None,
 ) -> JoinStrategy:
-    """Collect any required samples and choose broadcast vs shuffle."""
+    """Collect any required samples and choose a join strategy."""
     left, right = ir.children[:2]
     left_metadata = join_state.left.metadata
     right_metadata = join_state.right.metadata
@@ -1654,6 +1693,7 @@ async def choose_strategy(
         right_ordering.keys,
         scope=RowOrderingScope.RANK_LOCAL,
     )
+    cursor_strategy = _make_cursor_strategy(ir, left_metadata, right_metadata)
     if chunkwise:
         join_state.left.sample = TableSizeStats(
             local_sample=TableSample(ChunkStore(context)),
@@ -1723,6 +1763,7 @@ async def choose_strategy(
         left_sample=left_sample,
         right_sample=right_sample,
         chunkwise=chunkwise,
+        cursor_strategy=cursor_strategy,
         tracer=tracer,
     )
     if isinstance(proposed_strategy, BroadcastJoinStrategy):
@@ -1757,18 +1798,19 @@ async def choose_strategy(
                 left_sample=left_sample,
                 right_sample=right_sample,
                 chunkwise=False,
+                cursor_strategy=cursor_strategy,
                 tracer=None,
                 allow_broadcast=False,
             )
-            assert isinstance(strategy, ShuffleJoinStrategy)
+            assert isinstance(strategy, (CursorJoinStrategy, ShuffleJoinStrategy))
             if tracer is not None:
-                shuffle_decision = _shuffle_strategy_decision(
-                    strategy,
-                    left_partitioning,
-                    right_partitioning,
-                )
                 tracer.decision = (
-                    f"broadcast_{broadcast_candidate.side}_rejected_{shuffle_decision}"
+                    f"broadcast_{broadcast_candidate.side}_rejected_ordered_cursor"
+                    if isinstance(strategy, CursorJoinStrategy)
+                    else f"broadcast_{broadcast_candidate.side}_rejected_"
+                    + _shuffle_strategy_decision(
+                        strategy, left_partitioning, right_partitioning
+                    )
                 )
     else:
         strategy = proposed_strategy
@@ -1948,6 +1990,40 @@ async def join_actor(
                         collective_ids,
                         tracer=tracer,
                     )
+                )
+            elif isinstance(strategy, CursorJoinStrategy):
+                owner = left_metadata if strategy.owner_index == 0 else right_metadata
+                mapped = _remap_join_partitioning(
+                    ir,
+                    owner,
+                    strategy.owner_index,
+                    context,
+                    preserves_row_order=ir.options[0] in ("Inner", "Left", "Right"),
+                )
+                actor_tasks.append(
+                    OrderedJoin(
+                        context,
+                        comm,
+                        ir,
+                        ir_context,
+                        ch_out,
+                        ch_left,
+                        ch_right,
+                        ChannelMetadata(
+                            local_count=owner.local_count,
+                            partitioning=partitioning_or_none(
+                                mapped.inter_rank if mapped is not None else None,
+                                None,
+                                mapped.row_orderings if mapped is not None else (),
+                            ),
+                            duplicated=False,
+                        ),
+                        strategy.owner_index,
+                        strategy.owner_keys,
+                        strategy.other_keys,
+                        collective_ids.size_estimate,
+                        tracer,
+                    ).run()
                 )
             elif isinstance(strategy, ShuffleJoinStrategy):
                 actor_tasks.append(

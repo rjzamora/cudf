@@ -43,6 +43,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
     recv_metadata,
+    search_bound_positions,
     send_metadata,
     shutdown_channels_on_error,
 )
@@ -77,6 +78,67 @@ class OrderSchemePartitioningResult:
     """The extracted partitioning, or ``None`` if extraction was not possible."""
     chunks: ChunkStore
     """The consumed chunks, stored in replay order."""
+
+
+def _key_run_split(
+    chunk: AvailableTableChunk, keys: tuple[OrderKey, ...], *, leading: bool
+) -> int:
+    """Find the split after the first or before the last key run."""
+    table = chunk.table_view()
+    key_table = plc.Table([table.columns()[key.column_index] for key in keys])
+    row = 0 if leading else chunk.shape[0] - 1
+    boundary = plc.copying.slice(key_table, [row, row + 1], stream=chunk.stream)[0]
+    search = plc.search.upper_bound if leading else plc.search.lower_bound
+    split = (
+        search(
+            key_table,
+            boundary,
+            [key.order for key in keys],
+            [key.null_order for key in keys],
+            stream=chunk.stream,
+        )
+        .to_scalar(stream=chunk.stream)
+        .to_py(stream=chunk.stream)
+    )
+    assert isinstance(split, int)
+    return split
+
+
+async def split_key_run(
+    context: Context,
+    ir_context: IRExecutionContext,
+    chunk: TableChunk,
+    keys: tuple[OrderKey, ...],
+    *,
+    leading: bool,
+) -> tuple[TableChunk | None, TableChunk | None]:
+    """Split off the first or last run of equal ordering keys."""
+    if not (nrows := chunk.shape[0]):
+        return None, None
+    chunk, extra = await make_table_chunks_available_or_wait(
+        context, chunk, reserve_extra=0, net_memory_delta=0
+    )
+    with opaque_memory_usage(extra):
+        split = await ir_context.to_thread(_key_run_split, chunk, keys, leading=leading)
+        if split == 0:
+            return None, chunk
+        if split == nrows:
+            return chunk, None
+    chunk, extra = await make_table_chunks_available_or_wait(
+        context, chunk, reserve_extra=chunk.data_alloc_size(), net_memory_delta=0
+    )
+    with opaque_memory_usage(extra):
+        table = chunk.table_view()
+        left, right = (
+            TableChunk.from_pylibcudf_table(
+                view.copy(chunk.stream, context.br().device_mr),
+                chunk.stream,
+                exclusive_view=True,
+                br=context.br(),
+            )
+            for view in plc.copying.split(table, [split], stream=chunk.stream)
+        )
+        return left, right
 
 
 def _extract_boundaries_from_endpoint_rows(
@@ -471,10 +533,12 @@ class _RoutingPlan:
                 ir_context.get_cuda_stream,
                 upstreams=(input_boundary_chunk.stream, output_boundaries.stream),
             ) as stream:
-                lower_positions, upper_positions = _boundary_search_positions(
-                    input_boundary_chunk.table_view(),
+                keys = output_ordering.keys
+                lower_positions, upper_positions = search_bound_positions(
                     output_boundaries.table_view(),
-                    output_ordering,
+                    plc.Table(input_boundary_chunk.table_view().columns()[: len(keys)]),
+                    [key.order for key in keys],
+                    [key.null_order for key in keys],
                     stream,
                 )
             source_ranges = [
@@ -580,48 +644,6 @@ def _locally_sort_table(
         stream=stream,
         mr=br.device_mr,
     )
-
-
-def _boundary_search_positions(
-    input_boundary_table: plc.Table,
-    output_boundary_table: plc.Table,
-    output_ordering: Ordering,
-    stream: Stream,
-) -> tuple[list[int], list[int]]:
-    """
-    Search output boundary positions for projected input boundary rows.
-
-    Boundary tables must be valid on ``stream``. The returned host lists are
-    materialized from device data on ``stream``.
-    """
-    if input_boundary_table.num_rows() == 0:
-        return [], []
-    prefix_len = len(output_ordering.keys)
-    input_prefix_boundaries = plc.Table(input_boundary_table.columns()[:prefix_len])
-    orders = [key.order for key in output_ordering.keys]
-    null_orders = [key.null_order for key in output_ordering.keys]
-    # Keep both sides of equal-boundary runs for prefix/non-strict cases.
-    lower_col = plc.search.lower_bound(
-        output_boundary_table,
-        input_prefix_boundaries,
-        orders,
-        null_orders,
-        stream=stream,
-    )
-    upper_col = plc.search.upper_bound(
-        output_boundary_table,
-        input_prefix_boundaries,
-        orders,
-        null_orders,
-        stream=stream,
-    )
-    positions = DataFrame.from_table(
-        plc.Table([lower_col, upper_col]),
-        ["lower", "upper"],
-        [_PID_DTYPE, _PID_DTYPE],
-        stream,
-    ).to_polars()
-    return positions["lower"].to_list(), positions["upper"].to_list()
 
 
 def _source_output_range(

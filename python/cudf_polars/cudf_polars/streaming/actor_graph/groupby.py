@@ -30,7 +30,10 @@ from cudf_polars.dsl.expr import Col, NamedExpr
 from cudf_polars.dsl.ir import Distinct, GroupBy, Select, Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
-from cudf_polars.streaming.actor_graph.collectives.ordering import adjust_ordering
+from cudf_polars.streaming.actor_graph.collectives.ordering import (
+    adjust_ordering,
+    split_key_run,
+)
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.dispatch import (
@@ -39,6 +42,7 @@ from cudf_polars.streaming.actor_graph.dispatch import (
 )
 from cudf_polars.streaming.actor_graph.partitioning import (
     NormalizedPartitioning,
+    global_ordered_prefix,
     is_row_ordered_by,
     maybe_remap_partitioning,
     remap_ordering_keys,
@@ -470,67 +474,6 @@ async def _shuffle_reduce(
     await ch_out.drain(context)
 
 
-def _key_run_split(
-    chunk: AvailableTableChunk, keys: tuple[OrderKey, ...], *, leading: bool
-) -> int:
-    """Find the split after the first or before the last key run."""
-    table = chunk.table_view()
-    key_table = plc.Table([table.columns()[key.column_index] for key in keys])
-    row = 0 if leading else chunk.shape[0] - 1
-    boundary = plc.copying.slice(key_table, [row, row + 1], stream=chunk.stream)[0]
-    search = plc.search.upper_bound if leading else plc.search.lower_bound
-    split = (
-        search(
-            key_table,
-            boundary,
-            [key.order for key in keys],
-            [key.null_order for key in keys],
-            stream=chunk.stream,
-        )
-        .to_scalar(stream=chunk.stream)
-        .to_py(stream=chunk.stream)
-    )
-    assert isinstance(split, int)
-    return split
-
-
-async def _split_key_run(
-    context: Context,
-    ir_context: IRExecutionContext,
-    chunk: TableChunk,
-    keys: tuple[OrderKey, ...],
-    *,
-    leading: bool,
-) -> tuple[TableChunk | None, TableChunk | None]:
-    """Split off the first or last run of equal ordering keys."""
-    if not (nrows := chunk.shape[0]):
-        return None, None
-    chunk, extra = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
-    )
-    with opaque_memory_usage(extra):
-        split = await ir_context.to_thread(_key_run_split, chunk, keys, leading=leading)
-        if split == 0:
-            return None, chunk
-        if split == nrows:
-            return chunk, None
-    chunk, extra = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=chunk.data_alloc_size(), net_memory_delta=0
-    )
-    with opaque_memory_usage(extra):
-        table = chunk.table_view()
-        left, right = (
-            TableChunk.from_pylibcudf_table(
-                view.copy(chunk.stream, context.br().device_mr),
-                chunk.stream,
-                exclusive_view=True,
-                br=context.br(),
-            )
-            for view in plc.copying.split(table, [split], stream=chunk.stream)
-        )
-        return left, right
-
-
 async def _rank_ordering(
     context: Context, ordering: Ordering, nranks: int
 ) -> Ordering | None:
@@ -671,7 +614,7 @@ class _OrderedGroupCursor:
     ) -> None:
         rest: TableChunk | None = chunk
         if self.send_first:
-            first, rest = await _split_key_run(
+            first, rest = await split_key_run(
                 groupby.context,
                 groupby.ir_context,
                 chunk,
@@ -735,20 +678,7 @@ class _OrderedGroupBy:
         if _has_stable_sorted_agg(ir.agg_requests):
             return None
 
-        row_orderings = (
-            metadata.partitioning.row_orderings if metadata.partitioning else ()
-        )
-        best: tuple[OrderKey, ...] | None = None
-        for row in row_orderings:
-            if row.scope != RowOrderingScope.GLOBAL or row.group_keys:
-                continue
-            prefix = row.order_keys[: len(group_keys)]
-            if not prefix:
-                continue
-            if tuple(key.column_index for key in prefix) != group_keys[: len(prefix)]:
-                continue
-            if best is None or len(prefix) > len(best):
-                best = prefix
+        best = global_ordered_prefix(metadata.partitioning, group_keys)
         if inter_rank_ordering is None:
             return best
         keys = inter_rank_ordering.keys
@@ -976,7 +906,7 @@ class _OrderedGroupBy:
         while True:
             if current.shape[0]:
                 if cursor.carry is not None:
-                    first, current = await _split_key_run(
+                    first, current = await split_key_run(
                         self.context, self.ir_context, current, self.keys, leading=True
                     )
                     assert first is not None
@@ -993,7 +923,7 @@ class _OrderedGroupBy:
                     else:
                         current = head
                 if current is not None:
-                    complete, cursor.carry = await _split_key_run(
+                    complete, cursor.carry = await split_key_run(
                         self.context, self.ir_context, current, self.keys, leading=False
                     )
                     if complete is not None:

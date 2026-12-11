@@ -223,6 +223,80 @@ def test_dynamic_join_after_sort_on_join_keys(tmp_path, streaming_engine_factory
     assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
 
+@pytest.mark.engine_params(["ray"])
+@pytest.mark.parametrize("ray_num_ranks", [2, 3], scope="session")
+@pytest.mark.parametrize(
+    "how,coalesce",
+    [
+        ("inner", None),
+        ("left", None),
+        ("right", None),
+        ("right", False),
+        ("semi", None),
+        ("anti", None),
+    ],
+)
+def test_cursor_join_on_ordered_prefix(streaming_engine_factory, how, coalesce):
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            target_partition_size=32,
+            broadcast_limit=1,
+            fallback_mode="raise",
+            raise_on_fail=True,
+        )
+    )
+    left = pl.LazyFrame(
+        {
+            "time": [1, 1, 2, 2, 2, 3, 4, 5],
+            "key": ["A", "B", "A", "B", "A", "A", "B", "A"],
+            "left_value": range(8),
+        }
+    ).set_sorted("time")
+    right = pl.LazyFrame(
+        {
+            "time": [1, 2, 2, 2, 3, 4, 5, 6],
+            "key": ["A", "A", "B", "B", "A", "B", "C", "A"],
+            "right_value": range(8),
+        }
+    ).set_sorted("time")
+    q = left.join(right, on=["time", "key"], how=how, coalesce=coalesce)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.engine_params(["ray"])
+@pytest.mark.parametrize("nulls_equal", [False, True])
+def test_cursor_join_null_boundary(streaming_engine_factory, nulls_equal):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, broadcast_limit=1)
+    )
+    left = pl.LazyFrame(
+        {"time": [None, None, 1, 2], "left_value": range(4)}
+    ).set_sorted("time")
+    right = pl.LazyFrame(
+        {"time": [None, None, 1, 3], "right_value": range(4)}
+    ).set_sorted("time")
+    q = left.join(right, on="time", how="left", nulls_equal=nulls_equal)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.engine_params(["ray"])
+@pytest.mark.parametrize("ray_num_ranks", [3], scope="session")
+def test_cursor_join_descending_with_empty_rank(streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, broadcast_limit=1)
+    )
+    left = pl.LazyFrame({"time": [3, None], "x": [10, 20]}).set_sorted(
+        "time", descending=True, nulls_last=True
+    )
+    right = pl.LazyFrame({"time": [3, None], "y": [30, 40]}).set_sorted(
+        "time", descending=True, nulls_last=True
+    )
+    assert_gpu_result_equal(
+        left.join(right, on="time", how="left"), engine=engine, check_row_order=False
+    )
+
+
 def _join_ir(q: pl.LazyFrame) -> Join:
     engine = pl.GPUEngine(raise_on_fail=True, executor="streaming")
     ir = Translator(q._ldf.visit(), engine).translate_ir()
